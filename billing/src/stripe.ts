@@ -130,6 +130,7 @@ export type StripeSubscription = {
   canceled_at?: number | null;
   ended_at?: number | null;
   trial_end?: number | null;
+  latest_invoice?: string | { id: string } | null;
   pause_collection?: { behavior?: string } | null;
   /** Before the 2025-03-31 API version the period sat here, not on the items. */
   current_period_end?: number | null;
@@ -246,4 +247,6 @@ export const WEBHOOK_EVENTS = [
   "customer.subscription.resumed",
   "invoice.paid",
   "invoice.payment_failed",
+  "charge.refunded",
+  "charge.dispute.created",
 ];

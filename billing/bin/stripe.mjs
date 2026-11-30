@@ -18,6 +18,8 @@ export const WEBHOOK_EVENTS = [
   "customer.subscription.resumed",
   "invoice.paid",
   "invoice.payment_failed",
+  "charge.refunded",
+  "charge.dispute.created",
 ];
 const INTERVALS = ["day", "week", "month", "year"];
 

@@ -472,7 +472,7 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
 
   // ---- Stripe ----
 
-  function stripeApi<T>(method: "GET" | "POST", path: string, params: Parameters<typeof stripe>[3] = null, idempotencyKey?: string) {
+  function stripeApi<T>(method: "GET" | "POST" | "DELETE", path: string, params: Parameters<typeof stripe>[3] = null, idempotencyKey?: string) {
     if (!stripeKey) throw new Error("billing: STRIPE_SECRET_KEY isn't set");
     return stripe<T>(stripeKey, method, path, params, doFetch, idempotencyKey);
   }
@@ -579,7 +579,7 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
   }
 
   /** Re-reads a Stripe subscription and saves it. */
-  async function refreshStripe(id: string, userId: string | null, fetched?: StripeSubscription) {
+  async function refreshStripe(id: string, userId: string | null, fetched?: StripeSubscription, opts: { revoked?: boolean } = {}) {
     const at = now();
     const before = await find("stripe", id);
     let sub = fetched;
@@ -598,9 +598,11 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     if (!knownProduct(productId)) {
       // Something else sold from the same Stripe account.
       log({ event: "billing_stripe_ignored", key: id.slice(0, 12), product: productId || null });
-      return { found: true as const, changed: false };
+      return { found: true as const, changed: false, ignored: true };
     }
     const owner = userId ?? s.userId ?? before?.user_id ?? (await userForCustomer(s.customer)) ?? (await userForToken(s.accountToken));
+    // Ended over a refund or a dispute (stripeReversal): Stripe only says "canceled", so the reason is kept here.
+    const state = opts.revoked || (before?.state === "revoked" && s.state === "expired") ? "revoked" : s.state;
     const changed = await save({
       store: "stripe",
       id,
@@ -608,7 +610,7 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
       account_token: s.accountToken,
       app_id: s.customer,
       product_id: productId,
-      state: s.state,
+      state,
       expires_at: s.expiresAt,
       started_at: s.startedAt,
       acknowledged: 1,
@@ -656,11 +658,103 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
       return Response.json({ ok: true, ignored: "unreadable" });
     }
     log({ event: "billing_stripe_webhook", type: event.type ?? null });
+    if (event.type === "charge.refunded" || event.type === "charge.dispute.created") {
+      return Response.json({ ok: true, ...(await stripeReversal(event.type, event.data?.object ?? {})) });
+    }
     const id = subscriptionOf(event);
     if (!id) return Response.json({ ok: true, ignored: "not a subscription" });
     // The event says which subscription; what's true of it is read from Stripe.
     await refreshStripe(id, null);
     return Response.json({ ok: true });
+  }
+
+  /**
+   * Money went back: a charge refunded in full, or disputed with the bank.
+   * When it paid for one of our subscriptions, the subscription is ended on
+   * Stripe and kept as `revoked`, as an App Store refund is. A refund of an
+   * older invoice, or of part of one, changes nothing: only the latest
+   * invoice refunded in full takes access away. Any dispute does.
+   */
+  async function stripeReversal(type: string, object: Record<string, unknown>): Promise<{ revoked?: string; ignored?: string }> {
+    const dispute = type === "charge.dispute.created";
+    if (!dispute && object.refunded !== true) return { ignored: "partial refund" };
+    const intent = typeof object.payment_intent === "string" ? object.payment_intent : (object.payment_intent as { id?: string } | null)?.id;
+    if (!intent) return { ignored: "no payment" };
+    const paid = await stripeApi<{ data: { invoice?: string | { id: string } }[] }>("GET", "/invoice_payments", {
+      payment: { type: "payment_intent", payment_intent: intent },
+      limit: 1,
+    });
+    const invoiceRef = paid.data[0]?.invoice;
+    const invoiceId = typeof invoiceRef === "string" ? invoiceRef : invoiceRef?.id;
+    if (!invoiceId) return { ignored: "not an invoice" };
+    const invoice = await stripeApi<Record<string, unknown>>("GET", `/invoices/${encodeURIComponent(invoiceId)}`);
+    const id = subscriptionOf({ type: "invoice.read", data: { object: invoice } });
+    if (!id) return { ignored: "not a subscription" };
+    let sub: StripeSubscription;
+    try {
+      sub = await stripeApi<StripeSubscription>("GET", `/subscriptions/${encodeURIComponent(id)}`);
+    } catch (e) {
+      if (e instanceof StripeError && e.status === 404) return { ignored: "no subscription" };
+      throw e;
+    }
+    const productId = summarizeStripe(sub).productId ?? "";
+    // Never end a subscription to something else sold from the same Stripe account.
+    if (!knownProduct(productId)) return { ignored: "product" };
+    const latest = typeof sub.latest_invoice === "string" ? sub.latest_invoice : sub.latest_invoice?.id;
+    if (!dispute && latest && latest !== invoiceId) return { ignored: "older invoice" };
+    if (sub.status !== "canceled" && sub.status !== "incomplete_expired") {
+      try {
+        sub = await stripeApi<StripeSubscription>("DELETE", `/subscriptions/${encodeURIComponent(id)}`);
+      } catch (e) {
+        if (!(e instanceof StripeError) || e.status !== 404) throw e;
+      }
+    }
+    await refreshStripe(id, null, sub, { revoked: true });
+    log({ event: "billing_stripe_revoked", key: id.slice(0, 12), reason: dispute ? "dispute" : "refund" });
+    return { revoked: id };
+  }
+
+  /**
+   * An account is being deleted: stops what they pay by card and forgets
+   * them here. Their Stripe customer is deleted, which ends every
+   * subscription of theirs at once and takes their details out of Stripe;
+   * then their subscriptions, grants and customer rows go. Throws when
+   * Stripe can't be reached, before anything is removed, so nobody is
+   * forgotten here and still charged there.
+   *
+   * The App Store and Google Play only let the buyer cancel. `stillBilling`
+   * lists their subscriptions there that haven't ended, so the app can tell
+   * them, before the account goes, to cancel in the store's settings.
+   */
+  async function forget(userId: string): Promise<{ stripeCustomers: number; stillBilling: { store: Store; productId: string; expiresAt: number | null }[] }> {
+    const customers = (
+      await env.DB.prepare("SELECT customer_id, live FROM billing_stripe_customers WHERE user_id = ?").bind(userId).all<{ customer_id: string; live: number }>()
+    ).results;
+    const reachable = customers.filter((c) => stripeKey && c.live === (stripeLive ? 1 : 0));
+    for (const c of reachable) {
+      try {
+        await stripeApi("DELETE", `/customers/${encodeURIComponent(c.customer_id)}`);
+      } catch (e) {
+        if (!(e instanceof StripeError) || e.status !== 404) throw e;
+      }
+    }
+    // A customer made with the other mode's key (test, on a live Worker) can't be reached with this one.
+    if (reachable.length < customers.length) log({ event: "billing_forget_unreachable", customers: customers.length - reachable.length, level: "error" });
+    const { results } = await env.DB.prepare("SELECT * FROM billing_subscriptions WHERE user_id = ?").bind(userId).all<Row>();
+    const stillBilling = results
+      // Not ended, and not already set to end: the store will charge them again.
+      .filter((r) => r.store !== "stripe" && !FINAL_STATES.includes(r.state) && r.state !== "canceled")
+      .map((r) => ({ store: r.store, productId: r.product_id, expiresAt: r.expires_at }));
+    const spaces = await spacesOf(userId);
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM billing_subscriptions WHERE user_id = ?").bind(userId),
+      env.DB.prepare("DELETE FROM billing_stripe_customers WHERE user_id = ?").bind(userId),
+      env.DB.prepare("DELETE FROM billing_payer_spaces WHERE user_id = ?").bind(userId),
+      env.DB.prepare("DELETE FROM billing_grants WHERE user_id = ?").bind(userId),
+    ]);
+    log({ event: "billing_forgot", stripe_customers: reachable.length, still_billing: stillBilling.length });
+    if (results.length && options.onChange) await options.onChange({ userId, spaces });
+    return { stripeCustomers: reachable.length, stillBilling };
   }
 
   function notSetUp(missing: string): Response {
@@ -891,7 +985,7 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     return Response.json({ ok: true, entitlements: out });
   }
 
-  return { http, has, status, entitlement, grant, revokeGrant, reconcile, reportApple, reportGoogle, reportStripe };
+  return { http, has, status, entitlement, grant, revokeGrant, reconcile, forget, reportApple, reportGoogle, reportStripe };
 }
 
 /** A space's household entitlements, for code that has no billing() at hand. */

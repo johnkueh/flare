@@ -64,6 +64,8 @@ function fakeStripe() {
   const customers = new Map<string, Obj>();
   const sessions = new Map<string, Obj>();
   const subscriptions = new Map<string, Obj>();
+  /** invoice id -> { subscription, payment_intent } */
+  const invoices = new Map<string, Obj>();
   const calls: { method: string; path: string; body: Obj; headers: Record<string, string> }[] = [];
   const idempotent = new Map<string, Obj>();
   const list = (items: Iterable<Obj>) => Response.json({ object: "list", data: [...items] });
@@ -168,9 +170,24 @@ function fakeStripe() {
       const expand = (body.expand ?? []).includes("subscription") && session.subscription;
       return Response.json({ ...session, subscription: expand ? subscriptions.get(session.subscription) : session.subscription });
     }
-    if (one === "subscriptions" && method === "GET") {
+    if (one === "subscriptions" && (method === "GET" || method === "DELETE")) {
       const sub = subscriptions.get(key);
-      return sub ? Response.json(sub) : missing();
+      if (!sub) return missing();
+      if (method === "DELETE") Object.assign(sub, { status: "canceled", ended_at: 1 });
+      return Response.json(sub);
+    }
+    if (one === "customers" && method === "DELETE") {
+      if (!customers.delete(key)) return missing();
+      for (const sub of subscriptions.values()) if (sub.customer === key) Object.assign(sub, { status: "canceled", ended_at: 1 });
+      return Response.json({ id: key, deleted: true });
+    }
+    if (one === "invoice_payments" && method === "GET") {
+      assert.equal(body.payment.type, "payment_intent");
+      return list([...invoices.entries()].filter(([, i]) => i.payment_intent === body.payment.payment_intent).map(([invoice]) => ({ invoice })));
+    }
+    if (one === "invoices" && method === "GET") {
+      const invoice = invoices.get(key);
+      return invoice ? Response.json({ id: key, parent: { subscription_details: { subscription: invoice.subscription } } }) : missing();
     }
     return Response.json({ error: { message: `not faked: ${method} ${path}` } }, { status: 599 });
   }) as typeof fetch;
@@ -179,7 +196,7 @@ function fakeStripe() {
   function pay(sessionId: string, at: number, days = 30) {
     const session = sessions.get(sessionId);
     assert.ok(session, "no such session");
-    const sub = {
+    const sub: Obj = {
       id: id("sub"),
       status: "active",
       customer: session.customer,
@@ -192,12 +209,23 @@ function fakeStripe() {
       items: { data: [{ price: prices.get(session.line_items[0].price), current_period_end: Math.floor((at + days * DAY) / 1000) }] },
     };
     subscriptions.set(sub.id, sub);
+    renew(sub);
     session.status = "complete";
     session.subscription = sub.id;
     return sub;
   }
 
-  return { fn, calls, products, prices, portals, endpoints, customers, sessions, subscriptions, pay };
+  /** A new invoice on the subscription, paid: returns the payment it was paid with. */
+  function renew(sub: Obj): string {
+    const invoice = id("in");
+    const intent = id("pi");
+    invoices.set(invoice, { subscription: sub.id, payment_intent: intent });
+    sub.latest_invoice = invoice;
+    sub.latest_payment = intent;
+    return intent;
+  }
+
+  return { fn, calls, products, prices, portals, endpoints, customers, sessions, subscriptions, pay, renew };
 }
 
 describe("billing.json's Stripe prices", () => {
@@ -501,6 +529,71 @@ describe("Stripe in the Worker", () => {
     const portal = (await ((await bill.http(req("/v1/billing/stripe/portal", {}, "sam"))) as Response).json()) as { url: string };
     const config = [...api.portals.keys()][0];
     assert.equal(portal.url, `https://billing.stripe.test/p/${session.customer}?config=${config}&back=${encodeURIComponent("https://app.example/settings")}`);
+  });
+
+  it("a full refund of the latest invoice, or any dispute, ends the subscription and takes access away", async () => {
+    const bill = make();
+    const { session, sub } = await subscribe(bill);
+    await bill.reportStripe("sam", session);
+    const first = sub.latest_payment;
+    const second = api.renew(sub);
+
+    // Part of a charge back, or an older invoice in full: nothing changes.
+    assert.deepEqual(await (await webhook(bill, { type: "charge.refunded", data: { object: { refunded: false, payment_intent: second } } })).json(), { ok: true, ignored: "partial refund" });
+    assert.deepEqual(await (await webhook(bill, { type: "charge.refunded", data: { object: { refunded: true, payment_intent: first } } })).json(), { ok: true, ignored: "older invoice" });
+    assert.deepEqual(await (await webhook(bill, { type: "charge.refunded", data: { object: { refunded: true, payment_intent: "pi_one_off" } } })).json(), { ok: true, ignored: "not an invoice" });
+    assert.equal(await bill.has("sam", "plus"), true);
+    assert.equal(sub.status, "active");
+
+    assert.deepEqual(await (await webhook(bill, { type: "charge.refunded", data: { object: { refunded: true, payment_intent: second } } })).json(), { ok: true, revoked: sub.id });
+    assert.equal(sub.status, "canceled", "ended on Stripe too, so it never renews");
+    assert.equal(await bill.has("sam", "plus"), false);
+    assert.equal(await bill.has("alex", "plus", { space: SPACE }), false);
+    // Stripe's own "it was cancelled" afterwards doesn't lose the reason.
+    await webhook(bill, { type: "customer.subscription.deleted", data: { object: { id: sub.id } } });
+    assert.equal(db.sqlite.prepare("SELECT state FROM billing_subscriptions").get()?.state, "revoked");
+
+    const other = await subscribe(bill, "alex");
+    await bill.reportStripe("alex", other.session);
+    const old = other.sub.latest_payment;
+    api.renew(other.sub);
+    assert.deepEqual(await (await webhook(bill, { type: "charge.dispute.created", data: { object: { charge: "ch_1", payment_intent: old } } })).json(), { ok: true, revoked: other.sub.id });
+    assert.equal(await bill.has("alex", "plus"), false);
+
+    // Someone else's product in the same Stripe account is never ended from here.
+    api.subscriptions.set("sub_other", { id: "sub_other", status: "active", customer: "cus_x", items: { data: [{ price: { id: "price_x", lookup_key: "another.app.pro" } }] } });
+    const theirs = api.renew(api.subscriptions.get("sub_other") ?? {});
+    assert.deepEqual(await (await webhook(bill, { type: "charge.dispute.created", data: { object: { payment_intent: theirs } } })).json(), { ok: true, ignored: "product" });
+    assert.equal(api.subscriptions.get("sub_other")?.status, "active");
+  });
+
+  it("forget() ends what a deleted account pays by card, removes their rows, and says what the stores still bill", async () => {
+    const bill = make();
+    const { session, sub } = await subscribe(bill);
+    await bill.reportStripe("sam", session);
+    await bill.grant({ entitlement: "plus", user: "sam", until: now + DAY });
+    db.sqlite
+      .prepare("INSERT INTO billing_subscriptions (store, id, user_id, app_id, product_id, state, expires_at, updated_at) VALUES ('apple', 'a1', 'sam', 'com.example.app', ?, 'active', ?, 0), ('google', 'g1', 'sam', 'com.example.app', ?, 'canceled', ?, 0), ('apple', 'a2', 'alex', 'com.example.app', ?, 'active', ?, 0)")
+      .run(YEARLY, now + DAY, MONTHLY, now + DAY, YEARLY, now + DAY);
+
+    const done = await bill.forget("sam");
+    assert.deepEqual(done, { stripeCustomers: 1, stillBilling: [{ store: "apple", productId: YEARLY, expiresAt: now + DAY }] });
+    assert.equal(api.customers.size, 0);
+    assert.equal(sub.status, "canceled");
+    assert.equal(await bill.has("sam", "plus"), false);
+    assert.equal(await bill.has("alex", "plus"), true, "nobody else's rows are touched");
+    for (const table of ["billing_stripe_customers", "billing_grants"]) assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n, 0);
+    // Again, and for someone unknown: nothing to do, and no error.
+    assert.deepEqual(await bill.forget("sam"), { stripeCustomers: 0, stillBilling: [] });
+  });
+
+  it("forget() removes nothing when Stripe can't be reached", async () => {
+    const { session } = await subscribe(make());
+    const broken = make({ fetch: (async (input: RequestInfo | URL, init?: RequestInit) => (init?.method === "DELETE" ? new Response("{}", { status: 500 }) : api.fn(input, init))) as typeof fetch });
+    await broken.reportStripe("sam", session);
+    await assert.rejects(broken.forget("sam"));
+    assert.equal(await broken.has("sam", "plus"), true);
+    assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM billing_stripe_customers").get()?.n, 1);
   });
 
   it("ignores a subscription to something else sold from the same Stripe account, and answers 503 until set up", async () => {
