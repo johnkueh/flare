@@ -61,7 +61,7 @@ both apps read:
 ## The Worker
 
 ```sh
-pnpm add "@flare/links@github:johnkueh/flare#0.7.0&path:/links"
+pnpm add "@flare/links@github:johnkueh/flare#0.8.0&path:/links"
 ```
 
 ```ts

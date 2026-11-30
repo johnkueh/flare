@@ -71,12 +71,12 @@ until someone syncs. Nothing to babysit.
 **Worker**
 
 ```sh
-pnpm add "@sync/server@github:johnkueh/flare#0.7.0&path:/server"
-pnpm add "@flare/auth@github:johnkueh/flare#0.7.0&path:/auth"   # accounts (AUTH.md)
-pnpm add "@flare/flags@github:johnkueh/flare#0.7.0&path:/flags" # feature flags (FLAGS.md)
-pnpm add "@flare/push@github:johnkueh/flare#0.7.0&path:/push"   # push notifications (PUSH.md)
-pnpm add "@flare/links@github:johnkueh/flare#0.7.0&path:/links" # deep links (LINKS.md); then npx flare-links setup
-pnpm add "@flare/billing@github:johnkueh/flare#<tag>&path:/billing" # App Store, Play and Stripe subscriptions (BILLING.md)
+pnpm add "@sync/server@github:johnkueh/flare#0.8.0&path:/server"
+pnpm add "@flare/auth@github:johnkueh/flare#0.8.0&path:/auth"   # accounts (AUTH.md)
+pnpm add "@flare/flags@github:johnkueh/flare#0.8.0&path:/flags" # feature flags (FLAGS.md)
+pnpm add "@flare/push@github:johnkueh/flare#0.8.0&path:/push"   # push notifications (PUSH.md)
+pnpm add "@flare/links@github:johnkueh/flare#0.8.0&path:/links" # deep links (LINKS.md); then npx flare-links setup
+pnpm add "@flare/billing@github:johnkueh/flare#0.8.0&path:/billing" # App Store, Play and Stripe subscriptions (BILLING.md)
 ```
 
 ```ts
@@ -94,7 +94,7 @@ maven("https://jitpack.io")
 maven("https://pub-796846793f3e431ab3a92e0577c57dde.r2.dev/maven")
 
 // app/build.gradle.kts
-implementation("com.github.johnkueh:flare:0.7.0")
+implementation("com.github.johnkueh:flare:0.8.0")
 ```
 
 Then describe your data in one JSON file and open the store:
