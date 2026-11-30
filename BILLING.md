@@ -58,7 +58,7 @@ say what each one costs there (see [Web](#web-stripe)):
 ## The Worker
 
 ```sh
-pnpm add "@flare/billing@github:johnkueh/flare#<tag>&path:/billing"
+pnpm add "@flare/billing@github:johnkueh/flare#0.8.0&path:/billing"
 ```
 
 Add `node_modules/@flare/billing/migrations/billing.sql` next to your
