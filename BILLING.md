@@ -1,9 +1,10 @@
 # Store billing
 
-App Store and Google Play subscriptions for apps on Flare, with no
-third-party service. The app keeps its own paywall and store code; the
-app's Worker checks what the store signed, keeps the subscription's
-current state in its D1, and answers "does this person have Pro?". With
+App Store, Google Play and (on the web) Stripe subscriptions for apps on
+Flare, with no service in between. The app keeps its own paywall and
+store code; the app's Worker checks what the store signed, keeps the
+subscription's current state in its D1, and answers "does this person
+have Pro?" the same way wherever they paid. With
 `household: true`, one paying member unlocks an entitlement for everyone
 in each space (family, household) they're in.
 
@@ -11,13 +12,15 @@ in each space (family, household) they're in.
 phone ──buy──▶ App Store / Play
 phone ──POST /v1/billing/apple (signed transaction) | /google (purchase token)──▶ Worker ──re-read──▶ store API ──▶ D1
 App Store Server Notifications ──▶ /v1/billing/apple/notifications ──┘
-Play RTDN (Pub/Sub push) ──▶ /v1/billing/google/rtdn ──────────────────┘
+Play RTDN (Pub/Sub push) ──▶ /v1/billing/google/rtdn ──────────────────┤
+browser ──POST /v1/billing/stripe/checkout──▶ Stripe Checkout ──back with the session──▶ /v1/billing/stripe ──┤
+Stripe webhook ──▶ /v1/billing/stripe/webhook ─────────────────────────┘
 daily cron: reconcile() re-reads everything not finished, retries Play acknowledgements
 ```
 
 Every report and every notification re-reads the subscription's status
 from the store (App Store Server API "Get All Subscription Statuses", Play
-`purchases.subscriptionsv2.get`) instead of trusting what the message says
+`purchases.subscriptionsv2.get`, Stripe's subscription) instead of trusting what the message says
 or the order messages arrive in. The Worker acknowledges Play purchases
 itself: Play refunds a purchase nobody acknowledged within three days.
 
@@ -35,7 +38,22 @@ Which products unlock what, next to `flags.json`:
 ```
 
 Product ids are the App Store product ids and the Play subscription ids
-(use the same ids on both stores, or list both).
+(use the same ids on both stores, or list both). To sell on the web too,
+say what each one costs there (see [Web](#web-stripe)):
+
+```json
+{
+  "entitlements": {
+    "care": { "name": "Care", "products": ["com.me.app.care.yearly", "com.me.app.care.monthly"], "household": true }
+  },
+  "stripe": {
+    "prices": {
+      "com.me.app.care.monthly": { "amount": 999, "currency": "usd", "every": "month" },
+      "com.me.app.care.yearly": { "amount": 4999, "currency": "usd", "every": "year" }
+    }
+  }
+}
+```
 
 ## The Worker
 
@@ -54,7 +72,7 @@ import billingJson from "./billing.json";
 const bill = billing(env, { billing: billingJson, identify });
 
 // in fetch():
-const res = bill.http(request); // POST /v1/billing/apple, /google, the two notification URLs; GET /v1/billing/status
+const res = bill.http(request); // POST /v1/billing/apple, /google, /stripe…, the notification URLs; GET /v1/billing/status
 if (res) return res;
 
 // gate a paid route
@@ -69,13 +87,14 @@ export default {
 
 `identify(request)` returns `{ member }` (the user id from `@flare/auth`,
 or before accounts the device id) or a `Response` refusing the request.
-The notification routes don't use it: Apple's are checked by signature,
-Google's by the Pub/Sub token.
+Add `email` when you know it and Stripe fills it in at Checkout. The
+notification routes don't use it: Apple's and Stripe's are checked by
+signature, Google's by the Pub/Sub token.
 
 | Call | What it does |
 | --- | --- |
 | `has(user, key, { space? })` | Their own subscription, a grant, or (household) a paying member of `space` they're in |
-| `status(user, key, { space? })` | The same, with `own`, `paidBy`, `granted` and `expiresAt`, for the paywall and Settings |
+| `status(user, key, { space? })` | The same, with `own`, `store` (`apple`, `google` or `stripe`: where their own subscription is managed), `paidBy`, `granted` and `expiresAt`, for the paywall and Settings |
 | `entitlement(spaceId)` | Each household entitlement of a space and who pays for it |
 | `grant({ entitlement, user \| space, until, note })` / `revokeGrant(id)` | Access by hand: support comps, reviewers |
 | `reconcile({ limit })` | Re-reads up to `limit` (200) unfinished subscriptions; returns `ackOverdue` |
@@ -100,7 +119,13 @@ on) and `canceled` (auto-renew off; access to the end of the period) give
 access. `hold`, `paused`, `pending`, `expired`, `revoked` (refunded) and
 `superseded` (a Play upgrade or resubscribe replaced the token) don't. A
 state Play adds later reads as `pending` and is logged as
-`billing_google_unknown_state`, so it shows up before anyone complains.
+`billing_google_unknown_state`, so it shows up before anyone complains
+(`billing_stripe_unknown_status` for Stripe).
+
+On Stripe: `active` and `trialing` are `active`; set to end, `canceled`;
+`past_due` is `grace` while Stripe retries the card; `unpaid` is `hold`;
+`incomplete` is `pending`; `canceled` and `incomplete_expired` are
+`expired`.
 
 ### Who paid
 
@@ -110,6 +135,9 @@ account id. Purchases the store tells the Worker about before the app does
 are matched to the payer by it. A purchase reported by a different member
 (a restore on a new account) moves to that member and logs
 `billing_account_mismatch`; with `strictAccounts: true` it's refused.
+On Stripe the Worker makes the Checkout session itself, so the payer is
+always the signed-in member, and a session reported by anyone else is
+refused.
 
 ## Setup, once per app
 
@@ -153,6 +181,87 @@ Send a test notification from Play Console's RTDN page: the Worker logs
 The Worker reads them as ordinary Worker secrets (`wrangler secret put`,
 or `.dev.vars` under `wrangler dev`). Keep the `.p8` and the JSON key
 wherever you keep secrets, and list them in `secrets.required`.
+
+## Web (Stripe)
+
+One file, one command, two secrets.
+
+1. Put the prices in `billing.json` (above), under the same product ids
+   the stores use.
+2. With a Stripe key in the environment (start with a test key,
+   `sk_test_…`):
+
+   ```sh
+   STRIPE_SECRET_KEY=sk_test_… npx flare-billing stripe setup \
+     --webhook https://<your worker>/v1/billing/stripe/webhook
+   ```
+
+   ```
+   Stripe, test mode
+   + made product "Care"
+   + made price com.me.app.care.monthly, 9.99 USD a month
+   + made price com.me.app.care.yearly, 49.99 USD a year
+   + made the customer portal settings
+   + made webhook https://app.example.com/v1/billing/stripe/webhook
+
+   The webhook's signing secret is in ./STRIPE_WEBHOOK_SECRET (Stripe shows it once).
+   ```
+
+3. Secrets: `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (the file's
+   contents; delete the file after). Apply `migrations/billing.sql`
+   again as a new migration if you set billing up before Stripe: it only
+   adds what's missing.
+
+Run setup again whenever `billing.json` changes; it only makes what's
+missing or different, and `--dry-run` says what that would be. A changed
+amount becomes a new Stripe price under the same id, and people already
+subscribed keep paying what they agreed to. `flare-billing stripe check`
+compares Stripe with the file and changes nothing. A live key needs
+`--live`, so a test run never makes real products. The portal lets
+people change their card, see invoices, switch between an entitlement's
+prices, and cancel at the end of the period.
+
+Several apps can share one Stripe account: each Worker ignores
+subscriptions to products that aren't in its `billing.json`.
+
+### In the page
+
+No SDK. Ask the Worker for a URL and go there:
+
+```js
+// buy
+const { url } = await post("/v1/billing/stripe/checkout", { product: "com.me.app.care.yearly" });
+location.href = url;
+
+// back from Checkout at /?billing=success&session_id=cs_…: turn access on now,
+// without waiting for Stripe's webhook
+const session = new URLSearchParams(location.search).get("session_id");
+if (session) await post("/v1/billing/stripe", { session });
+
+// manage (card, invoices, switch plan, cancel)
+location.href = (await post("/v1/billing/stripe/portal", {})).url;
+```
+
+| Route | Answers |
+| --- | --- |
+| `POST /v1/billing/stripe/checkout` `{ product, space? }` | `{ url }`, or `409 ALREADY_SUBSCRIBED` when they already pay for it in any store, `503 NOT_SET_UP` before setup has run |
+| `POST /v1/billing/stripe` `{ session }` | `{ ok, entitlements }`, as the `/apple` and `/google` reports do |
+| `POST /v1/billing/stripe/portal` | `{ url }`, or `404 NO_CUSTOMER` for someone who has never been to Checkout |
+| `POST /v1/billing/stripe/webhook` | Stripe's own; checked by signature |
+
+Someone who subscribed in the phone app has `store: "apple"` or
+`"google"` in `GET /v1/billing/status`: send them to the store's
+subscription settings instead of the portal.
+
+Where Stripe sends the browser back to is `billing(env, { stripe: {
+success, cancel, portalReturn } })`, paths on the Worker's own origin
+(defaults `/?billing=success`, `/?billing=cancelled` and `/`).
+`"tax": true` in `billing.json`'s `stripe` turns on Stripe Tax at
+Checkout, and `"promotionCodes": true` shows the promotion code box.
+
+Locally, `stripe listen --forward-to localhost:8787/v1/billing/stripe/webhook`
+(the Stripe CLI) forwards test events and prints its own signing secret
+for `.dev.vars`.
 
 ## iOS
 
@@ -235,15 +344,18 @@ fun report(purchase: Purchase) {
 
 `pnpm test` in `billing/` runs Apple transactions and notifications signed
 by a fake Apple chain made in the test, Play against a fake Developer API,
-and RTDNs signed by a fake Google key. For the real loop: a sandbox
-purchase (iOS) or a license tester's purchase (Play) against a preview
-Worker.
+RTDNs signed by a fake Google key, and Stripe (setup, Checkout, webhooks)
+against a fake Stripe API. For the real loop: a sandbox purchase (iOS), a
+license tester's purchase (Play), or a test-mode key and card
+`4242 4242 4242 4242` (Stripe) against a preview Worker.
 
 ## Not included yet
 
 - One-time purchases (non-consumables, consumables). Subscriptions only.
 - Offer codes, promotional offers and win-back offers that need a signature
   from the server.
-- A setup CLI (`flare-billing setup`, `status`, `grant`).
+- A setup CLI for the App Store and Play halves, and `flare-billing grant`.
+- On Stripe: free trials, one-time payments, and taking access away on a
+  refund or dispute (cancel the subscription when you refund it).
 - Revenue numbers. Proceeds, MRR and churn stay in App Store Connect and
   Play Console.

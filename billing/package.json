@@ -2,7 +2,7 @@
   "name": "@flare/billing",
   "private": true,
   "type": "module",
-  "description": "App Store and Google Play subscriptions for apps on Flare: the store's signed data checked in the Worker, status re-read on every notification, access in the app's D1, one payer covering a household. Cloudflare only and no npm dependencies (see BILLING.md).",
+  "description": "App Store, Google Play and Stripe subscriptions for apps on Flare: the store's signed data checked in the Worker, status re-read on every notification, access in the app's D1, one payer covering a household. Cloudflare only and no npm dependencies (see BILLING.md).",
   "exports": {
     ".": "./src/index.ts",
     "./spaces": "./src/spaces.ts"
@@ -27,6 +27,10 @@
   },
   "files": [
     "src",
-    "migrations"
-  ]
+    "migrations",
+    "bin"
+  ],
+  "bin": {
+    "flare-billing": "./bin/flare-billing.mjs"
+  }
 }

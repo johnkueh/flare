@@ -1,7 +1,7 @@
-// App Store and Google Play subscriptions for a Flare app's Worker (BILLING.md).
+// App Store, Google Play and Stripe subscriptions for a Flare app's Worker (BILLING.md).
 //
 //   const bill = billing(env, { billing: billingJson, identify });
-//   const res = bill.http(request);      // POST /v1/billing/apple, /google, the store notifications; GET /v1/billing/status
+//   const res = bill.http(request);      // POST /v1/billing/apple, /google, /stripe…, the store notifications; GET /v1/billing/status
 //   if (res) return res;
 //   if (!(await bill.has(userId, "care", { space: spaceId }))) return Response.json({ code: "CARE_REQUIRED" }, { status: 402 });
 //
@@ -9,7 +9,7 @@
 //
 // The stores are the source of truth. Every report from the app and every
 // store notification re-reads the subscription's current status from the
-// store (App Store Server API, Play Developer API) rather than trusting
+// store (App Store Server API, Play Developer API, Stripe API) rather than trusting
 // the order notifications arrive in, and a daily reconcile re-reads
 // everything not finished. Rows live in the app's own D1
 // (migrations/billing.sql); households come from space_members.
@@ -36,10 +36,23 @@ import {
 } from "./google.ts";
 import { type BillingFile, checkBilling, type EntitlementKey, entitlementsOf } from "./schema.ts";
 import { FINAL_STATES, grantsAccess, type State } from "./state.ts";
+import {
+  checkWebhook,
+  isLiveKey,
+  knownStatus,
+  stripe,
+  StripeError,
+  type StripePrice,
+  type StripeSession,
+  type StripeSubscription,
+  subscriptionOf,
+  summarize as summarizeStripe,
+} from "./stripe.ts";
 
 export { accountToken, APPLE_ROOT_CA_G3, AppleSignatureError, resetAppleToken, verifyAppleJws } from "./apple.ts";
 export { checkPushToken, resetGoogleToken, summarize } from "./google.ts";
-export { checkBilling, entitlementsOf, type BillingFile, type Entitlement, type EntitlementKey } from "./schema.ts";
+export { checkBilling, entitlementsOf, type BillingFile, type Entitlement, type EntitlementKey, type StripePriceConfig } from "./schema.ts";
+export { checkWebhook, signWebhook, STRIPE_API_VERSION, StripeError, WEBHOOK_EVENTS } from "./stripe.ts";
 export { grantsAccess, type State } from "./state.ts";
 
 export interface BillingEnv {
@@ -59,6 +72,20 @@ export interface BillingEnv {
    *  signs as, for Real-Time Developer Notifications. */
   GOOGLE_RTDN_AUDIENCE?: string;
   GOOGLE_RTDN_SERVICE_ACCOUNT?: string;
+  /** Stripe, for the web: a secret (or restricted) key, and the webhook
+   *  endpoint's signing secret. `flare-billing stripe setup` makes the second. */
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+}
+
+/** Where Stripe sends the browser back to. Paths on the Worker's own origin. */
+export interface StripePages {
+  /** After paying. `session_id` is added to its query. ["/?billing=success"] */
+  success?: string;
+  /** After backing out of Checkout. ["/?billing=cancelled"] */
+  cancel?: string;
+  /** From the Customer Portal's "Return" link. ["/"] */
+  portalReturn?: string;
 }
 
 /** How a household entitlement follows its payer. Defaults in brackets. */
@@ -73,8 +100,9 @@ export interface HouseholdRules {
   maxMembers?: number;
 }
 
-/** Who a request is: the member (the user, or before accounts the device). */
-export type Identity = { member: string };
+/** Who a request is: the member (the user, or before accounts the device).
+ *  `email`, when known, fills in Stripe Checkout and gets the receipts. */
+export type Identity = { member: string; email?: string };
 
 export interface BillingOptions<F extends BillingFile> {
   /** The app's billing.json. */
@@ -88,6 +116,8 @@ export interface BillingOptions<F extends BillingFile> {
   strictAccounts?: boolean;
   /** Where the routes are mounted. Default "/v1". */
   prefix?: string;
+  /** Where Stripe Checkout and the Customer Portal return to. */
+  stripe?: StripePages;
   /** Called after a payer's subscription changes, with the spaces they're
    *  in: write the new state into each space's data so it syncs. */
   onChange?: (change: { userId: string; spaces: string[] }) => unknown;
@@ -99,8 +129,10 @@ export interface BillingOptions<F extends BillingFile> {
   log?: (event: Record<string, unknown>) => void;
 }
 
+export type Store = "apple" | "google" | "stripe";
+
 type Row = {
-  store: "apple" | "google";
+  store: Store;
   id: string;
   user_id: string | null;
   account_token: string | null;
@@ -119,6 +151,9 @@ export type EntitlementStatus = {
   active: boolean;
   /** The member's own subscription gives it. */
   own: boolean;
+  /** Where that subscription was bought, so the app knows where it's
+   *  managed: the store's own settings, or (stripe) the portal. */
+  store: Store | null;
   /** Members whose subscriptions give it to the space. */
   paidBy: string[];
   /** Given by hand (grant()). */
@@ -134,6 +169,11 @@ const DAY = 24 * 60 * 60 * 1000;
 /** Play refunds a purchase not acknowledged within three days; the
  *  reconcile shouts about any still unacknowledged after two. */
 export const ACK_OVERDUE_MS = 2 * DAY;
+
+/** Stripe Price ids by product id, kept while the Worker stays warm. */
+const stripePrices = new Map<string, string>();
+/** For tests. */
+export const resetStripePrices = () => stripePrices.clear();
 
 export function billing<F extends BillingFile>(env: BillingEnv, options: BillingOptions<F>) {
   const problems = checkBilling(options.billing);
@@ -160,6 +200,8 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     if (googleAccount === undefined) googleAccount = env.GOOGLE_PLAY_SERVICE_ACCOUNT ? JSON.parse(env.GOOGLE_PLAY_SERVICE_ACCOUNT) : null;
     return googleAccount;
   };
+  const stripeKey = env.STRIPE_SECRET_KEY ?? "";
+  const stripeLive = isLiveKey(stripeKey);
 
   // ---- Rows ----
 
@@ -428,6 +470,204 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     return Response.json({ ok: true });
   }
 
+  // ---- Stripe ----
+
+  function stripeApi<T>(method: "GET" | "POST", path: string, params: Parameters<typeof stripe>[3] = null, idempotencyKey?: string) {
+    if (!stripeKey) throw new Error("billing: STRIPE_SECRET_KEY isn't set");
+    return stripe<T>(stripeKey, method, path, params, doFetch, idempotencyKey);
+  }
+
+  async function userForCustomer(customer: string): Promise<string | null> {
+    const row = await env.DB.prepare("SELECT user_id FROM billing_stripe_customers WHERE customer_id = ?").bind(customer).first<{ user_id: string }>();
+    return row?.user_id ?? null;
+  }
+
+  async function customerOf(userId: string): Promise<string | null> {
+    const row = await env.DB.prepare("SELECT customer_id FROM billing_stripe_customers WHERE user_id = ? AND live = ?")
+      .bind(userId, stripeLive ? 1 : 0)
+      .first<{ customer_id: string }>();
+    return row?.customer_id ?? null;
+  }
+
+  /** The member's Stripe customer, made the first time they go to pay. One
+   *  per member and mode (test, live), so they keep their cards and invoices. */
+  async function customerFor(userId: string, email?: string): Promise<string> {
+    const known = await customerOf(userId);
+    if (known) return known;
+    const made = await stripeApi<{ id: string }>(
+      "POST",
+      "/customers",
+      { ...(email && { email }), metadata: { user_id: userId } },
+      `flare-customer-${stripeLive ? "live" : "test"}-${userId}`,
+    );
+    await env.DB.prepare("INSERT OR IGNORE INTO billing_stripe_customers (user_id, live, customer_id, created_at) VALUES (?, ?, ?, ?)")
+      .bind(userId, stripeLive ? 1 : 0, made.id, now())
+      .run();
+    return (await customerOf(userId)) ?? made.id;
+  }
+
+  /** The Stripe Price for a product id: the one holding it as its lookup key. */
+  async function priceFor(productId: string): Promise<string | null> {
+    const cacheKey = `${stripeKey.slice(-8)}:${productId}`;
+    const cached = stripePrices.get(cacheKey);
+    if (cached) return cached;
+    const found = await stripeApi<{ data: StripePrice[] }>("GET", "/prices", { lookup_keys: [productId], active: true, limit: 1 });
+    const id = found.data[0]?.id ?? null;
+    if (id) stripePrices.set(cacheKey, id);
+    return id;
+  }
+
+  /** A path on the Worker's own origin, never somewhere else. */
+  function page(request: Request, path: string | undefined, fallback: string): URL {
+    const safe = path && path.startsWith("/") && !path.startsWith("//") && !path.includes("\\") ? path : fallback;
+    return new URL(safe, new URL(request.url).origin);
+  }
+
+  /** A Stripe Checkout page for one product, as a URL to send the browser to. */
+  async function checkout(request: Request, who: Identity, productId: string, spaceId: string | null): Promise<Response> {
+    if (!stripeKey) return notSetUp("STRIPE_SECRET_KEY");
+    if (!knownProduct(productId) || !options.billing.stripe?.prices?.[productId]) return problem({ code: "UNKNOWN_PRODUCT", status: 400 });
+    for (const key of entitlementsOf(options.billing, productId) as EntitlementKey<F>[]) {
+      // Paying twice for the same thing (again here, or on top of the App Store) helps nobody.
+      if ((await status(who.member, key)).own) return problem({ code: "ALREADY_SUBSCRIBED", status: 409 });
+    }
+    const price = await priceFor(productId);
+    if (!price) {
+      log({ event: "billing_stripe_no_price", product: productId, level: "error" });
+      return problem({ code: "NOT_SET_UP", status: 503 });
+    }
+    const customer = await customerFor(who.member, who.email);
+    const success = page(request, options.stripe?.success, "/?billing=success");
+    // Stripe swaps the session's id in for this, and it has to arrive unescaped.
+    const successUrl = `${success}${success.search ? "&" : "?"}session_id={CHECKOUT_SESSION_ID}`;
+    const session = await stripeApi<StripeSession>("POST", "/checkout/sessions", {
+      mode: "subscription",
+      customer,
+      client_reference_id: who.member,
+      line_items: [{ price, quantity: 1 }],
+      success_url: successUrl,
+      cancel_url: String(page(request, options.stripe?.cancel, "/?billing=cancelled")),
+      subscription_data: {
+        metadata: { user_id: who.member, account_token: await accountToken(who.member), ...(spaceId && { space_id: spaceId }) },
+      },
+      ...(options.billing.stripe?.promotionCodes && { allow_promotion_codes: true }),
+      ...(options.billing.stripe?.tax && { automatic_tax: { enabled: true }, customer_update: { address: "auto" } }),
+    });
+    log({ event: "billing_stripe_checkout", product: productId });
+    return Response.json({ url: session.url });
+  }
+
+  /** The Customer Portal (cards, invoices, switch plan, cancel), as a URL. */
+  async function portal(request: Request, who: Identity): Promise<Response> {
+    if (!stripeKey) return notSetUp("STRIPE_SECRET_KEY");
+    const customer = await customerOf(who.member);
+    if (!customer) return problem({ code: "NO_CUSTOMER", status: 404 });
+    // The settings `flare-billing stripe setup` made for these products
+    // (another app may share the Stripe account); without them, the account's default.
+    const configs = await stripeApi<{ data: { id: string; metadata?: Record<string, string> | null }[] }>("GET", "/billing_portal/configurations", {
+      active: true,
+      limit: 100,
+    });
+    const ours = Object.keys(options.billing.stripe?.prices ?? {});
+    const configuration = configs.data.find((c) => (c.metadata?.flare_products ?? "").split(",").some((id) => ours.includes(id)))?.id;
+    const session = await stripeApi<{ url: string }>("POST", "/billing_portal/sessions", {
+      customer,
+      return_url: String(page(request, options.stripe?.portalReturn, "/")),
+      ...(configuration && { configuration }),
+    });
+    return Response.json({ url: session.url });
+  }
+
+  /** Re-reads a Stripe subscription and saves it. */
+  async function refreshStripe(id: string, userId: string | null, fetched?: StripeSubscription) {
+    const at = now();
+    const before = await find("stripe", id);
+    let sub = fetched;
+    if (!sub) {
+      try {
+        sub = await stripeApi<StripeSubscription>("GET", `/subscriptions/${encodeURIComponent(id)}`);
+      } catch (e) {
+        if (!(e instanceof StripeError) || e.status !== 404) throw e;
+        if (before) await save({ ...before, state: "expired", updated_at: at });
+        return { found: false as const };
+      }
+    }
+    if (!knownStatus(sub)) log({ event: "billing_stripe_unknown_status", status: sub.status, level: "error" });
+    const s = summarizeStripe(sub);
+    const productId = s.productId ?? before?.product_id ?? "";
+    if (!knownProduct(productId)) {
+      // Something else sold from the same Stripe account.
+      log({ event: "billing_stripe_ignored", key: id.slice(0, 12), product: productId || null });
+      return { found: true as const, changed: false };
+    }
+    const owner = userId ?? s.userId ?? before?.user_id ?? (await userForCustomer(s.customer)) ?? (await userForToken(s.accountToken));
+    const changed = await save({
+      store: "stripe",
+      id,
+      user_id: owner,
+      account_token: s.accountToken,
+      app_id: s.customer,
+      product_id: productId,
+      state: s.state,
+      expires_at: s.expiresAt,
+      started_at: s.startedAt,
+      acknowledged: 1,
+      environment: s.live ? "Production" : "test",
+      space_id: s.spaceId,
+      updated_at: at,
+    });
+    return { found: true as const, changed };
+  }
+
+  /** The browser came back from Checkout: read the session it names, so
+   *  access is on before Stripe's webhook gets here. */
+  async function reportStripe(userId: string, sessionId: string): Promise<Problem | null> {
+    if (!stripeKey) return { code: "NOT_SET_UP", status: 503 };
+    let session: StripeSession;
+    try {
+      session = await stripeApi<StripeSession>("GET", `/checkout/sessions/${encodeURIComponent(sessionId)}`, { expand: ["subscription"] });
+    } catch (e) {
+      if (e instanceof StripeError && (e.status === 404 || e.status === 400)) return { code: "INVALID_SESSION", status: 400 };
+      throw e;
+    }
+    if (session.client_reference_id !== userId) {
+      log({ event: "billing_account_mismatch", store: "stripe", user: userId.slice(0, 8) });
+      return { code: "ACCOUNT_MISMATCH", status: 403 };
+    }
+    const sub = session.subscription;
+    if (session.status !== "complete" || !sub) return { code: "NOT_PAID", status: 409 };
+    if (typeof sub === "string") await refreshStripe(sub, userId);
+    else await refreshStripe(sub.id, userId, sub);
+    return null;
+  }
+
+  async function stripeWebhook(request: Request): Promise<Response> {
+    if (!env.STRIPE_WEBHOOK_SECRET) return notSetUp("STRIPE_WEBHOOK_SECRET");
+    const payload = await request.text();
+    const reason = await checkWebhook(env.STRIPE_WEBHOOK_SECRET, payload, request.headers.get("stripe-signature"), now());
+    if (reason) {
+      log({ event: "billing_stripe_webhook_rejected", reason, level: "error" });
+      return problem({ code: "INVALID_SIGNATURE", status: 400 });
+    }
+    let event: { type?: string; data?: { object?: Record<string, unknown> } };
+    try {
+      event = JSON.parse(payload);
+    } catch {
+      return Response.json({ ok: true, ignored: "unreadable" });
+    }
+    log({ event: "billing_stripe_webhook", type: event.type ?? null });
+    const id = subscriptionOf(event);
+    if (!id) return Response.json({ ok: true, ignored: "not a subscription" });
+    // The event says which subscription; what's true of it is read from Stripe.
+    await refreshStripe(id, null);
+    return Response.json({ ok: true });
+  }
+
+  function notSetUp(missing: string): Response {
+    log({ event: "billing_stripe_not_configured", missing, level: "error" });
+    return problem({ code: "NOT_SET_UP", status: 503 });
+  }
+
   // ---- Access ----
 
   function products(key: string): string[] {
@@ -498,9 +738,11 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     const household = space ? await spaceStatus(space, key) : { paidBy: [], expiresAt: null, granted: false };
     const expiries = own.map((r) => r.expires_at ?? 0).concat(household.expiresAt ?? 0);
     const expiresAt = Math.max(...expiries) || null;
+    const latest = own.reduce<Row | null>((a, r) => (!a || (r.expires_at ?? 0) > (a.expires_at ?? 0) ? r : a), null);
     return {
       active: own.length > 0 || granted || household.paidBy.length > 0,
       own: own.length > 0,
+      store: latest?.store ?? null,
       paidBy: household.paidBy,
       granted,
       expiresAt,
@@ -561,6 +803,10 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
         if (row.store === "google") {
           const r = await refreshGoogle(row.app_id, row.id, null, null);
           if (r.found && r.changed) changed++;
+        } else if (row.store === "stripe") {
+          if (!stripeKey) continue;
+          const r = await refreshStripe(row.id, null);
+          if (r.found && r.changed) changed++;
         } else if (appleKey) {
           const t = { originalTransactionId: row.id, transactionId: row.id, bundleId: row.app_id, productId: row.product_id, environment: row.environment ?? "Production" };
           if (await refreshApple(t, null, null)) changed++;
@@ -600,7 +846,8 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
   async function route(request: Request, path: string): Promise<Response> {
     if (path === "/apple/notifications" && request.method === "POST") return appleNotification(request);
     if (path === "/google/rtdn" && request.method === "POST") return googleNotification(request);
-    if (!["/apple", "/google", "/status"].includes(path)) return problem({ code: "NOT_FOUND", status: 404 });
+    if (path === "/stripe/webhook" && request.method === "POST") return stripeWebhook(request);
+    if (!["/apple", "/google", "/stripe", "/stripe/checkout", "/stripe/portal", "/status"].includes(path)) return problem({ code: "NOT_FOUND", status: 404 });
     if (!options.identify) throw new Error("billing: pass identify to serve the app routes");
     const who = await options.identify(request);
     if (who instanceof Response) return who;
@@ -614,8 +861,16 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     const body = await request.json<Record<string, unknown>>().catch(() => null);
     const space = typeof body?.space === "string" ? body.space : null;
     if (space && !(await isMember(who.member, space))) return problem({ code: "NOT_A_MEMBER", status: 403 });
+    if (path === "/stripe/portal") return portal(request, who);
+    if (path === "/stripe/checkout") {
+      if (typeof body?.product !== "string") return problem({ code: "INVALID_REQUEST", status: 400 });
+      return checkout(request, who, body.product, space);
+    }
     let refused: Problem | null;
-    if (path === "/apple") {
+    if (path === "/stripe") {
+      if (typeof body?.session !== "string") return problem({ code: "INVALID_REQUEST", status: 400 });
+      refused = await reportStripe(who.member, body.session);
+    } else if (path === "/apple") {
       if (typeof body?.transaction !== "string") return problem({ code: "INVALID_REQUEST", status: 400 });
       refused = await reportApple(who.member, body.transaction, space);
     } else {
@@ -636,7 +891,7 @@ export function billing<F extends BillingFile>(env: BillingEnv, options: Billing
     return Response.json({ ok: true, entitlements: out });
   }
 
-  return { http, has, status, entitlement, grant, revokeGrant, reconcile, reportApple, reportGoogle };
+  return { http, has, status, entitlement, grant, revokeGrant, reconcile, reportApple, reportGoogle, reportStripe };
 }
 
 /** A space's household entitlements, for code that has no billing() at hand. */

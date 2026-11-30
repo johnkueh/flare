@@ -62,6 +62,8 @@ function derSignature(raw: Uint8Array, size: number): Uint8Array {
 export type Issued = { der: Uint8Array; keys: CryptoKeyPair; subject: string; curve: Curve };
 
 const DAY = 24 * 60 * 60 * 1000;
+// Before any clock a test sets, so the chain is valid at the test's time and at the real one.
+const VALID_FROM = Date.parse("2026-01-01T00:00:00Z");
 
 export async function issue(opts: {
   subject: string;
@@ -83,7 +85,7 @@ export async function issue(opts: {
     int(crypto.getRandomValues(new Uint8Array(8))),
     seq(oid(ALG[signer.curve])),
     name(signer.subject),
-    seq(utcTime(opts.notBefore ?? Date.now() - DAY), utcTime(opts.notAfter ?? Date.now() + 365 * DAY)),
+    seq(utcTime(opts.notBefore ?? VALID_FROM), utcTime(opts.notAfter ?? Date.now() + 365 * DAY)),
     name(opts.subject),
     spki,
     ...(exts.length ? [tlv(0xa3, seq(...exts))] : []),
