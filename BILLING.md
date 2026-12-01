@@ -97,6 +97,7 @@ signature, Google's by the Pub/Sub token.
 | `status(user, key, { space? })` | The same, with `own`, `store` (`apple`, `google` or `stripe`: where their own subscription is managed), `paidBy`, `granted` and `expiresAt`, for the paywall and Settings |
 | `entitlement(spaceId)` | Each household entitlement of a space and who pays for it |
 | `grant({ entitlement, user \| space, until, note })` / `revokeGrant(id)` | Access by hand: support comps, reviewers |
+| `forget(user)` | An account is being deleted: deletes their Stripe customer (which ends what they pay by card at once), then removes their subscriptions, grants and customer rows. Throws before removing anything when Stripe can't be reached. Returns `stillBilling`, their App Store and Play subscriptions that will renew: only the buyer can cancel those, so tell them to before the account goes |
 | `reconcile({ limit })` | Re-reads up to `limit` (200) unfinished subscriptions; returns `ackOverdue` |
 | `onChange({ userId, spaces })` (option) | After a payer's subscription changes: write the new state into each space so caregivers' phones get it through sync |
 
@@ -125,7 +126,9 @@ state Play adds later reads as `pending` and is logged as
 On Stripe: `active` and `trialing` are `active`; set to end, `canceled`;
 `past_due` is `grace` while Stripe retries the card; `unpaid` is `hold`;
 `incomplete` is `pending`; `canceled` and `incomplete_expired` are
-`expired`.
+`expired`. A dispute, or a full refund of the latest invoice, ends the
+subscription on Stripe and reads `revoked`, as an App Store refund does;
+a partial refund, or a refund of an older invoice, changes nothing.
 
 ### Who paid
 
@@ -212,7 +215,8 @@ One file, one command, two secrets.
    again as a new migration if you set billing up before Stripe: it only
    adds what's missing.
 
-Run setup again whenever `billing.json` changes; it only makes what's
+Run setup again whenever `billing.json` changes, and after upgrading
+this package (a newer version may listen for more webhook events); it only makes what's
 missing or different, and `--dry-run` says what that would be. A changed
 amount becomes a new Stripe price under the same id, and people already
 subscribed keep paying what they agreed to. `flare-billing stripe check`
@@ -355,7 +359,6 @@ license tester's purchase (Play), or a test-mode key and card
 - Offer codes, promotional offers and win-back offers that need a signature
   from the server.
 - A setup CLI for the App Store and Play halves, and `flare-billing grant`.
-- On Stripe: free trials, one-time payments, and taking access away on a
-  refund or dispute (cancel the subscription when you refund it).
+- On Stripe: free trials and one-time payments.
 - Revenue numbers. Proceeds, MRR and churn stay in App Store Connect and
   Play Console.
