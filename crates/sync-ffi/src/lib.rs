@@ -149,6 +149,14 @@ impl SyncStore {
         self.with(|s| Ok(serde_json::Value::Array(s.list(&collection, order_by.as_deref())?).to_string()))
     }
 
+    /// The live documents whose id is `from` or after and `to` or before
+    /// (text order; nil: no bound), as a JSON array sorted like `list`.
+    /// Reads only those documents: give ids a leading day to read by date.
+    pub fn list_between(&self, collection: String, from: Option<String>, to: Option<String>, order_by: Option<String>) -> Result<String, SyncError> {
+        self.with(|s| Ok(serde_json::Value::Array(
+            s.list_between(&collection, from.as_deref(), to.as_deref(), order_by.as_deref())?).to_string()))
+    }
+
     pub fn members(&self, collection: String, doc: String, field: String) -> Result<Vec<String>, SyncError> {
         self.with(|s| s.members(&collection, &doc, &field))
     }
