@@ -137,6 +137,11 @@ while more {                                       // GET /v1/spaces/{id}/change
 }
 ```
 
+A collection that only grows (a diary, a log) is read a slice at a time:
+`store.listBetween(collection:from:to:orderBy:)` returns the documents whose
+id falls between two strings, and reads nothing else. Start ids with the day
+(`2026-12-06-k3f9`) and a week is `from: "2026-12-01", to: "2026-12-07\u{10FFFF}"`.
+
 Pull whenever the live WebSocket (`/v1/spaces/{id}/live`) reports a
 version past `cursor()`, on launch, and on foreground.
 

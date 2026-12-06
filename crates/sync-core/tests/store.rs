@@ -289,3 +289,21 @@ fn reopening_keeps_node_and_clock() {
     drop(s);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn lists_a_range_of_ids() {
+    let mut a = phone(1);
+    for id in ["2026-12-04", "2026-12-05", "2026-12-05-k3f9", "2026-12-06", "2026-12-07"] {
+        a.put_doc("groceries", id, json!({"name": id}).as_object().unwrap()).unwrap();
+    }
+    a.delete_doc("groceries", "2026-12-06").unwrap();
+    let ids = |from: Option<&str>, to: Option<&str>| -> Vec<String> {
+        a.list_between("groceries", from, to, None).unwrap().iter()
+            .map(|d| d["id"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ids(Some("2026-12-05"), Some("2026-12-06")), ["2026-12-05", "2026-12-05-k3f9"]);
+    assert_eq!(ids(Some("2026-12-05"), Some("2026-12-05\u{10FFFF}")), ["2026-12-05", "2026-12-05-k3f9"]);
+    assert_eq!(ids(None, Some("2026-12-04")), ["2026-12-04"]);
+    assert_eq!(ids(Some("2026-12-07"), None), ["2026-12-07"]);
+    assert_eq!(ids(None, None).len(), a.list("groceries", None).unwrap().len());
+}

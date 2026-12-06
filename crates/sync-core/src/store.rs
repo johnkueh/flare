@@ -477,10 +477,23 @@ impl Store {
     /// Every live document in a collection. Sorted by `order_by`'s value
     /// (missing last) when given, then by id.
     pub fn list(&self, c: &str, order_by: Option<&str>) -> Result<Vec<Value>, SyncError> {
+        self.list_between(c, None, None, order_by)
+    }
+
+    /// The live documents of a collection whose id is `from` or after and
+    /// `to` or before, compared as text (`None`: no bound on that side).
+    /// Only those documents are read, so a collection whose ids start with
+    /// a day (`2026-12-06`, `2026-12-06-k3f9`) is read a week or a month at
+    /// a time however long it grows. An id-prefix read is `from: "p"`,
+    /// `to: "p\u{10FFFF}"`. Sorted as `list` sorts.
+    pub fn list_between(&self, c: &str, from: Option<&str>, to: Option<&str>, order_by: Option<&str>)
+        -> Result<Vec<Value>, SyncError> {
         let mut st = self.db.prepare_cached(
-            "SELECT d, f, s, v, t FROM entries WHERE c = ?1 ORDER BY d, f, s")?;
+            "SELECT d, f, s, v, t FROM entries
+             WHERE c = ?1 AND (?2 IS NULL OR d >= ?2) AND (?3 IS NULL OR d <= ?3)
+             ORDER BY d, f, s")?;
         let rows: Vec<(String, String, String, String, String)> = st
-            .query_map([c], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map(params![c, from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<Result<_, _>>()?;
         let mut docs = Vec::new();
         let mut i = 0;
